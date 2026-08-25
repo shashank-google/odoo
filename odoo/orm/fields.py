@@ -17,7 +17,7 @@ from operator import attrgetter
 from psycopg2.extras import Json as PsycopgJson
 
 from odoo.exceptions import AccessError, MissingError
-from odoo.tools import Query, SQL, reset_cached_properties, sql
+from odoo.tools import Query, SQL, reset_cached_properties, sql, config
 from odoo.tools.constants import PREFETCH_MAX
 from odoo.tools.misc import SENTINEL, ReadonlyDict, Sentinel, unique
 
@@ -777,9 +777,34 @@ class Field(typing.Generic[T]):
     _related_groups = property(attrgetter('groups'))
     _related_aggregator = property(attrgetter('aggregator'))
 
+    @property
+    def _mssql_column_type(self) -> tuple[str, str] | None:
+        if self._column_type is None:
+            return None
+        t_name, t_sql = self._column_type
+        mapping = {
+            'bool': ('bit', 'BIT'),
+            'int4': ('int', 'INT'),
+            'float8': ('float', 'FLOAT(53)'),
+            'numeric': ('decimal', 'DECIMAL(19,4)'),
+            'varchar': ('nvarchar', 'NVARCHAR(MAX)' if t_sql.upper() == 'VARCHAR' else t_sql.replace('VARCHAR', 'NVARCHAR').replace('varchar', 'nvarchar')),
+            'text': ('nvarchar', 'NVARCHAR(MAX)'),
+            'html': ('nvarchar', 'NVARCHAR(MAX)'),
+            'date': ('date', 'DATE'),
+            'timestamp': ('datetime2', 'DATETIME2(6)'),
+            'bytea': ('varbinary', 'VARBINARY(MAX)'),
+            'jsonb': ('nvarchar', 'NVARCHAR(MAX)'),
+        }
+        return mapping.get(t_name, (t_name, t_sql))
+
     @functools.cached_property
     def column_type(self) -> tuple[str, str] | None:
         """ Return the actual column type for this field, if stored as a column. """
+        backend = config.get('db_backend', 'postgresql')
+        if backend == 'mssql':
+            if self.company_dependent or self.translate:
+                return ('nvarchar', 'NVARCHAR(MAX)')
+            return self._mssql_column_type
         return ('jsonb', 'jsonb') if self.company_dependent or self.translate else self._column_type
 
     @property
@@ -1218,23 +1243,29 @@ class Field(typing.Generic[T]):
         if self.company_dependent:
             fallback = self.get_company_dependent_fallback(model)
             fallback = self.convert_to_column(self.convert_to_write(fallback, model), model)
-            # in _read_group_orderby the result of field to sql will be mogrified and split to
-            # e.g SQL('COALESCE(%s->%s') and SQL('to_jsonb(%s))::boolean') as 2 orderby values
-            # and concatenated by SQL(',') in the final result, which works in an unexpected way
-            sql_field = SQL(
-                "COALESCE(%(column)s->%(company_id)s,to_jsonb(%(fallback)s::%(column_type)s))",
-                column=sql_field,
-                company_id=str(model.env.company.id),
-                fallback=fallback,
-                column_type=SQL(self._column_type[1]),
-            )
-            if self.type in ('boolean', 'integer', 'float', 'monetary'):
-                return SQL('(%s)::%s', sql_field, SQL(self._column_type[1]))
-            # here the specified value for a company might be NULL e.g. '{"1": null}'::jsonb
-            # the result of current sql_field might be 'null'::jsonb
-            # ('null'::jsonb)::text == 'null'
-            # ('null'::jsonb->>0)::text IS NULL
-            return SQL('(%s->>0)::%s', sql_field, SQL(self._column_type[1]))
+            backend = config.get('db_backend', 'postgresql')
+            if backend == 'mssql':
+                col_type = self._mssql_column_type[1] if self._mssql_column_type else 'NVARCHAR(MAX)'
+                sql_field = SQL(
+                    "COALESCE(JSON_VALUE(%(column)s, %(path)s), %(fallback)s)",
+                    column=sql_field,
+                    path=f"$.{model.env.company.id}",
+                    fallback=fallback,
+                )
+                if self.type in ('boolean', 'integer', 'float', 'monetary'):
+                    return SQL('TRY_CAST(%s AS %s)', sql_field, SQL(col_type))
+                return sql_field
+            else:
+                sql_field = SQL(
+                    "COALESCE(%(column)s->%(company_id)s,to_jsonb(%(fallback)s::%(column_type)s))",
+                    column=sql_field,
+                    company_id=str(model.env.company.id),
+                    fallback=fallback,
+                    column_type=SQL(self._column_type[1]),
+                )
+                if self.type in ('boolean', 'integer', 'float', 'monetary'):
+                    return SQL('(%s)::%s', sql_field, SQL(self._column_type[1]))
+                return SQL('(%s->>0)::%s', sql_field, SQL(self._column_type[1]))
 
         return sql_field
 

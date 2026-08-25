@@ -11,8 +11,9 @@ from operator import attrgetter
 import psycopg2
 
 from odoo.exceptions import UserError
-from odoo.tools import SQL, human_size
+from odoo.tools import SQL, human_size, config
 from odoo.tools.mimetypes import guess_mimetype
+from odoo.tools.misc import SENTINEL, Sentinel
 
 from .fields import Field
 
@@ -38,9 +39,17 @@ class Binary(Field):
     _depends_context = ('bin_size',)    # depends on context (content or size)
     attachment = True                   # whether value is stored in attachment
 
+    def __init__(self, string: str | Sentinel = SENTINEL, **kwargs):
+        if 'attachment' in kwargs:
+            self.attachment = bool(kwargs['attachment'])
+        super().__init__(string=string, **kwargs)
+
     @functools.cached_property
     def column_type(self):
-        return None if self.attachment else ('bytea', 'bytea')
+        if self.attachment:
+            return None
+        backend = config.get('db_backend', 'postgresql')
+        return ('varbinary', 'VARBINARY(MAX)') if backend == 'mssql' else ('bytea', 'bytea')
 
     def _get_attrs(self, model_class, name):
         attrs = super()._get_attrs(model_class, name)
@@ -76,10 +85,12 @@ class Binary(Field):
             if (guess_mimetype(decoded_value).startswith('image/svg') and
                     not record.env.is_system()):
                 raise UserError(record.env._("Only admins can upload SVG files."))
+        backend = config.get('db_backend', 'postgresql')
         if isinstance(value, bytes):
-            return psycopg2.Binary(value)
+            return value if backend == 'mssql' else psycopg2.Binary(value)
         try:
-            return psycopg2.Binary(str(value).encode('ascii'))
+            raw_bytes = str(value).encode('ascii')
+            return raw_bytes if backend == 'mssql' else psycopg2.Binary(raw_bytes)
         except UnicodeEncodeError:
             raise UserError(record.env._("ASCII characters are required for %(value)s in %(field)s", value=value, field=self.name))
 

@@ -296,8 +296,12 @@ class Registry(Mapping[str, type["BaseModel"]]):
             self.has_unaccent = db.has_unaccent(cr)
             self.has_trigram = db.has_trigram(cr)
 
-        self.unaccent = _unaccent if self.has_unaccent else lambda x: x  # type: ignore
-        self.unaccent_python = remove_accents if self.has_unaccent else lambda x: x
+        if config.get('db_backend') == 'mssql':
+            self.unaccent = lambda x: x
+            self.unaccent_python = lambda x: x
+        else:
+            self.unaccent = _unaccent if self.has_unaccent else lambda x: x  # type: ignore
+            self.unaccent_python = remove_accents if self.has_unaccent else lambda x: x
 
     @classmethod
     @locked
