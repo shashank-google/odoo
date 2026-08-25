@@ -394,6 +394,22 @@ class configmanager:
                          help="specify the maximum number of physical connections to PostgreSQL")
         group.add_option("--db_maxconn_gevent", dest="db_maxconn_gevent", type='int', my_default=None,
                          help="specify the maximum number of physical connections to PostgreSQL specifically for the gevent worker")
+        group.add_option("--db_backend", dest="db_backend", type='choice', my_default='postgresql', env_name='ODOO_DB_BACKEND',
+                         choices=['postgresql', 'mssql'],
+                         help="specify the database engine backend ('postgresql' or 'mssql')")
+        group.add_option("--mssql_driver", dest="mssql_driver", my_default='ODBC Driver 18 for SQL Server', env_name='MSSQL_DRIVER',
+                         help="specify ODBC driver name for SQL Server")
+        group.add_option("--mssql_auth_mode", dest="mssql_auth_mode", type='choice', my_default='sql', env_name='MSSQL_AUTH_MODE',
+                         choices=['sql', 'integrated', 'azure_msi', 'azure_service_principal'],
+                         help="specify SQL Server authentication mode")
+        group.add_option("--mssql_multisubnet_failover", dest="mssql_multisubnet_failover", action="store_true", my_default=False,
+                         help="enable MultiSubnetFailover for MSSQL Always On Availability Groups")
+        group.add_option("--db_ssl_verify", dest="db_ssl_verify", action="store_true", my_default=True,
+                         help="verify server certificate for database SSL/TLS connection")
+        group.add_option("--azure_client_id", dest="azure_client_id", my_default='', env_name='AZURE_CLIENT_ID',
+                         help="Azure Client ID for Service Principal authentication")
+        group.add_option("--azure_client_secret", dest="azure_client_secret", my_default='', env_name='AZURE_CLIENT_SECRET',
+                         help="Azure Client Secret for Service Principal authentication")
         group.add_option("--db-template", dest="db_template", my_default="template0", env_name='PGDATABASE_TEMPLATE',
                          help="specify a custom database template to create a new database")
         parser.add_option_group(group)
