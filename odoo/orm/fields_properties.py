@@ -10,7 +10,7 @@ from collections import abc, defaultdict
 from operator import attrgetter
 
 from odoo.exceptions import AccessError, UserError, MissingError
-from odoo.tools import SQL, OrderedSet, is_list_of, html_sanitize
+from odoo.tools import SQL, OrderedSet, is_list_of, html_sanitize, config
 from odoo.tools.misc import frozendict, has_list_types
 from odoo.tools.translate import _
 
@@ -673,6 +673,9 @@ class Properties(Field):
 
     def property_to_sql(self, field_sql: SQL, property_name: str, model: BaseModel, alias: str, query: Query) -> SQL:
         check_property_field_value_name(property_name)
+        backend = config.get('db_backend', 'postgresql')
+        if backend == 'mssql':
+            return SQL("JSON_QUERY(%s, %s)", field_sql, f"$.{property_name}")
         return SQL("(%s -> %s)", field_sql, property_name)
 
     def condition_to_sql(self, field_expr: str, operator: str, value, model: BaseModel, alias: str, query: Query) -> SQL:
@@ -754,8 +757,12 @@ class Properties(Field):
         except KeyError:
             raise ValueError(f"Invalid operator {operator} for Properties")
 
+        backend = config.get('db_backend', 'postgresql')
         if isinstance(value, str):
-            sql_left = SQL("(%s ->> %s)", raw_sql_field, property_name)  # JSONified value
+            if backend == 'mssql':
+                sql_left = SQL("JSON_VALUE(%s, %s)", raw_sql_field, f"$.{property_name}")
+            else:
+                sql_left = SQL("(%s ->> %s)", raw_sql_field, property_name)  # JSONified value
             sql_right = SQL("%s", value)
             sql = SQL(
                 "%s%s%s",

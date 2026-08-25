@@ -14,7 +14,7 @@ from psycopg2.extras import Json as PsycopgJson
 
 from odoo.exceptions import AccessError, UserError
 from odoo.netsvc import COLOR_PATTERN, DEFAULT, GREEN, RED, ColoredFormatter
-from odoo.tools import SQL, html_normalize, html_sanitize, html2plaintext, is_html_empty, plaintext2html, sql
+from odoo.tools import SQL, html_normalize, html_sanitize, html2plaintext, is_html_empty, plaintext2html, sql, config
 from odoo.tools.misc import OrderedSet, SENTINEL, Sentinel
 from odoo.tools.sql import pattern_to_translated_trigram_pattern, pg_varchar, value_to_translated_trigram_pattern
 from odoo.tools.translate import html_translate
@@ -41,6 +41,8 @@ class BaseString(Field[str | typing.Literal[False]]):
         # translate is either True, False, or a callable
         if 'translate' in kwargs and not callable(kwargs['translate']):
             kwargs['translate'] = bool(kwargs['translate'])
+        if 'size' in kwargs:
+            self.size = kwargs['size']
         super().__init__(string=string, **kwargs)
 
     _related_translate = property(attrgetter('translate'))
@@ -408,7 +410,11 @@ class BaseString(Field[str | typing.Literal[False]]):
         sql_field = super().to_sql(model, alias)
         if self.translate and not model.env.context.get('prefetch_langs'):
             langs = self.get_translation_fallback_langs(model.env)
-            sql_field_langs = [SQL("%s->>%s", sql_field, lang) for lang in langs]
+            backend = config.get('db_backend', 'postgresql')
+            if backend == 'mssql':
+                sql_field_langs = [SQL("JSON_VALUE(%s, %s)", sql_field, f"$.{lang}") for lang in langs]
+            else:
+                sql_field_langs = [SQL("%s->>%s", sql_field, lang) for lang in langs]
             if len(sql_field_langs) == 1:
                 return sql_field_langs[0]
             return SQL("COALESCE(%s)", SQL(", ").join(sql_field_langs))
