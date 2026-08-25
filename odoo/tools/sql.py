@@ -207,6 +207,18 @@ class SQL:
 
 def existing_tables(cr, tablenames):
     """ Return the names of existing tables among ``tablenames``. """
+    if not tablenames:
+        return []
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cr.execute(SQL("""
+            SELECT o.name
+            FROM sys.objects o
+            WHERE o.name IN %s
+              AND o.type IN ('U', 'V')
+              AND o.schema_id = SCHEMA_ID('dbo')
+        """, tuple(tablenames)))
+        return [row[0] for row in cr.fetchall()]
     cr.execute(SQL("""
         SELECT c.relname
           FROM pg_class c
@@ -236,6 +248,25 @@ def table_kind(cr, tablename: str) -> TableKind | None:
     table, or a view (ignores indexes, sequences, toast tables, and partitioned
     tables; unlogged tables are considered regular)
     """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cr.execute(SQL("""
+            SELECT o.type
+            FROM sys.objects o
+            WHERE o.name = %s AND o.schema_id = SCHEMA_ID('dbo')
+        """, tablename))
+        if not cr.rowcount:
+            return None
+        row = cr.fetchone()
+        if not row:
+            return None
+        t = row[0].strip()
+        if t == 'U':
+            return TableKind.Regular
+        elif t == 'V':
+            return TableKind.View
+        return TableKind.Other
+
     cr.execute(SQL("""
         SELECT c.relkind, c.relpersistence
           FROM pg_class c
@@ -277,6 +308,19 @@ SQL_ORDER_BY_TYPE = defaultdict(lambda: 16, {
 
 def create_model_table(cr, tablename, comment=None, columns=()):
     """ Create the table for a model. """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        seq_name = f"{tablename}_id_seq"
+        create_sequence_mssql(cr, seq_name)
+        colspecs = [
+            SQL('[id] INT NOT NULL DEFAULT (NEXT VALUE FOR %s)', SQL.identifier(seq_name)),
+            *(SQL("%s %s", SQL.identifier(colname), SQL(coltype)) for colname, coltype, _ in columns),
+            SQL('CONSTRAINT %s PRIMARY KEY CLUSTERED ([id])', SQL.identifier(f"{tablename}_pk")),
+        ]
+        cr.execute(SQL("CREATE TABLE %s (%s)", SQL.identifier(tablename), SQL(", ").join(colspecs)))
+        _schema.debug("Table %r: created (MSSQL)", tablename)
+        return
+
     colspecs = [
         SQL('id SERIAL NOT NULL'),
         *(SQL("%s %s", SQL.identifier(colname), SQL(coltype)) for colname, coltype, _ in columns),
@@ -304,6 +348,20 @@ def table_columns(cr, tablename):
     """ Return a dict mapping column names to their configuration. The latter is
         a dict with the data from the table ``information_schema.columns``.
     """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cr.execute(SQL("""
+            SELECT 
+                c.name AS column_name,
+                t.name AS udt_name,
+                c.max_length AS character_maximum_length,
+                CASE WHEN c.is_nullable = 1 THEN 'YES' ELSE 'NO' END AS is_nullable
+            FROM sys.columns c
+            JOIN sys.types t ON c.user_type_id = t.user_type_id
+            WHERE c.object_id = OBJECT_ID(%s)
+        """, f"dbo.{tablename}"))
+        return {row['column_name']: row for row in cr.dictfetchall()}
+
     # Do not select the field `character_octet_length` from `information_schema.columns`
     # because specific access right restriction in the context of shared hosting (Heroku, OVH, ...)
     # might prevent a postgres user to read this field.
@@ -318,6 +376,13 @@ def table_columns(cr, tablename):
 
 def column_exists(cr, tablename, columnname):
     """ Return whether the given column exists. """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cr.execute(SQL("""
+            SELECT 1 FROM sys.columns
+            WHERE object_id = OBJECT_ID(%s) AND name = %s
+        """, f"dbo.{tablename}", columnname))
+        return cr.rowcount
     cr.execute(SQL(
         """ SELECT 1 FROM information_schema.columns
             WHERE table_name=%s AND column_name=%s
@@ -329,6 +394,20 @@ def column_exists(cr, tablename, columnname):
 
 def create_column(cr, tablename, columnname, columntype, comment=None):
     """ Create a column with the given type. """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        default_clause = SQL(" DEFAULT 0") if columntype.upper() in ('BIT', 'BOOLEAN') else SQL("")
+        sql = SQL(
+            "ALTER TABLE %s ADD %s %s%s",
+            SQL.identifier(tablename),
+            SQL.identifier(columnname),
+            SQL(columntype),
+            default_clause,
+        )
+        cr.execute(sql)
+        _schema.debug("Table %r: added column %r of type %s (MSSQL)", tablename, columnname, columntype)
+        return
+
     sql = SQL(
         "ALTER TABLE %s ADD COLUMN %s %s %s",
         SQL.identifier(tablename),
@@ -347,6 +426,16 @@ def create_column(cr, tablename, columnname, columntype, comment=None):
 
 def rename_column(cr, tablename, columnname1, columnname2):
     """ Rename the given column. """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cr.execute(SQL(
+            "EXEC sp_rename %s, %s, 'COLUMN'",
+            f"dbo.{tablename}.{columnname1}",
+            columnname2,
+        ))
+        _schema.debug("Table %r: renamed column %r to %r (MSSQL)", tablename, columnname1, columnname2)
+        return
+
     cr.execute(SQL(
         "ALTER TABLE %s RENAME COLUMN %s TO %s",
         SQL.identifier(tablename),
@@ -376,6 +465,16 @@ def convert_column_translatable(cr, tablename, columnname, columntype):
 
 
 def _convert_column(cr, tablename, columnname, columntype, using: SQL):
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        query = SQL(
+            "ALTER TABLE %s ALTER COLUMN %s %s",
+            SQL.identifier(tablename), SQL.identifier(columnname), SQL(columntype),
+        )
+        cr.execute(query, log_exceptions=False)
+        _schema.debug("Table %r: column %r changed to type %s (MSSQL)", tablename, columnname, columntype)
+        return
+
     query = SQL(
         "ALTER TABLE %s ALTER COLUMN %s DROP DEFAULT, ALTER COLUMN %s TYPE %s USING %s",
         SQL.identifier(tablename), SQL.identifier(columnname),
@@ -402,7 +501,9 @@ def drop_depending_views(cr, table, column):
 
 
 def get_depending_views(cr, table, column):
-    # http://stackoverflow.com/a/11773226/75349
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        return []
     cr.execute(SQL("""
         SELECT distinct quote_ident(dependee.relname), dependee.relkind
         FROM pg_depend
@@ -422,6 +523,25 @@ def get_depending_views(cr, table, column):
 
 def set_not_null(cr, tablename, columnname):
     """ Add a NOT NULL constraint on the given column. """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cols = table_columns(cr, tablename)
+        col_info = cols.get(columnname, {})
+        udt_name = col_info.get('udt_name', 'nvarchar')
+        max_len = col_info.get('character_maximum_length')
+        if max_len and max_len > 0 and udt_name in ('nvarchar', 'varchar'):
+            col_type = f"{udt_name}({max_len // (2 if udt_name == 'nvarchar' else 1)})"
+        elif udt_name in ('nvarchar', 'varchar') and max_len == -1:
+            col_type = f"{udt_name}(MAX)"
+        else:
+            col_type = udt_name
+        cr.execute(SQL(
+            "ALTER TABLE %s ALTER COLUMN %s %s NOT NULL",
+            SQL.identifier(tablename), SQL.identifier(columnname), SQL(col_type),
+        ), log_exceptions=False)
+        _schema.debug("Table %r: column %r: added constraint NOT NULL (MSSQL)", tablename, columnname)
+        return
+
     query = SQL(
         "ALTER TABLE %s ALTER COLUMN %s SET NOT NULL",
         SQL.identifier(tablename), SQL.identifier(columnname),
@@ -432,6 +552,25 @@ def set_not_null(cr, tablename, columnname):
 
 def drop_not_null(cr, tablename, columnname):
     """ Drop the NOT NULL constraint on the given column. """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cols = table_columns(cr, tablename)
+        col_info = cols.get(columnname, {})
+        udt_name = col_info.get('udt_name', 'nvarchar')
+        max_len = col_info.get('character_maximum_length')
+        if max_len and max_len > 0 and udt_name in ('nvarchar', 'varchar'):
+            col_type = f"{udt_name}({max_len // (2 if udt_name == 'nvarchar' else 1)})"
+        elif udt_name in ('nvarchar', 'varchar') and max_len == -1:
+            col_type = f"{udt_name}(MAX)"
+        else:
+            col_type = udt_name
+        cr.execute(SQL(
+            "ALTER TABLE %s ALTER COLUMN %s %s NULL",
+            SQL.identifier(tablename), SQL.identifier(columnname), SQL(col_type),
+        ), log_exceptions=False)
+        _schema.debug("Table %r: column %r: dropped constraint NOT NULL (MSSQL)", tablename, columnname)
+        return
+
     cr.execute(SQL(
         "ALTER TABLE %s ALTER COLUMN %s DROP NOT NULL",
         SQL.identifier(tablename), SQL.identifier(columnname),
@@ -441,6 +580,15 @@ def drop_not_null(cr, tablename, columnname):
 
 def constraint_definition(cr, tablename, constraintname):
     """ Return the given constraint's definition. """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cr.execute(SQL("""
+            SELECT definition
+            FROM sys.check_constraints
+            WHERE parent_object_id = OBJECT_ID(%s) AND name = %s
+        """, f"dbo.{tablename}", constraintname))
+        return cr.fetchone()[0] if cr.rowcount else None
+
     cr.execute(SQL("""
         SELECT COALESCE(d.description, pg_get_constraintdef(c.oid))
         FROM pg_constraint c
@@ -454,16 +602,18 @@ def constraint_definition(cr, tablename, constraintname):
 
 def add_constraint(cr, tablename, constraintname, definition):
     """ Add a constraint on the given table. """
+    backend = getattr(cr, '_backend_name', 'postgresql')
     query1 = SQL(
         "ALTER TABLE %s ADD CONSTRAINT %s %s",
         SQL.identifier(tablename), SQL.identifier(constraintname), SQL(definition.replace('%', '%%')),
     )
-    query2 = SQL(
-        "COMMENT ON CONSTRAINT %s ON %s IS %s",
-        SQL.identifier(constraintname), SQL.identifier(tablename), definition,
-    )
     cr.execute(query1, log_exceptions=False)
-    cr.execute(query2, log_exceptions=False)
+    if backend != 'mssql':
+        query2 = SQL(
+            "COMMENT ON CONSTRAINT %s ON %s IS %s",
+            SQL.identifier(constraintname), SQL.identifier(tablename), definition,
+        )
+        cr.execute(query2, log_exceptions=False)
     _schema.debug("Table %r: added constraint %r as %s", tablename, constraintname, definition)
 
 
@@ -489,6 +639,30 @@ def add_foreign_key(cr, tablename1, columnname1, tablename2, columnname2, ondele
 
 
 def get_foreign_keys(cr, tablename1, columnname1, tablename2, columnname2, ondelete):
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        del_action_map = {
+            'RESTRICT': 'NO_ACTION',
+            'NO ACTION': 'NO_ACTION',
+            'CASCADE': 'CASCADE',
+            'SET NULL': 'SET_NULL',
+            'SET DEFAULT': 'SET_DEFAULT',
+        }
+        del_action = del_action_map.get(ondelete.upper(), 'NO_ACTION')
+        cr.execute(SQL("""
+            SELECT fk.name
+            FROM sys.foreign_keys fk
+            JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
+            JOIN sys.tables t1 ON fk.parent_object_id = t1.object_id
+            JOIN sys.columns c1 ON fkc.parent_object_id = c1.object_id AND fkc.parent_column_id = c1.column_id
+            JOIN sys.tables t2 ON fk.referenced_object_id = t2.object_id
+            JOIN sys.columns c2 ON fkc.referenced_object_id = c2.object_id AND fkc.referenced_column_id = c2.column_id
+            WHERE t1.name = %s AND c1.name = %s
+              AND t2.name = %s AND c2.name = %s
+              AND fk.delete_referential_action_desc = %s
+        """, tablename1, columnname1, tablename2, columnname2, del_action))
+        return [r[0] for r in cr.fetchall()]
+
     deltype = _CONFDELTYPES[ondelete.upper()]
     cr.execute(SQL(
         """
@@ -515,7 +689,14 @@ def fix_foreign_key(cr, tablename1, columnname1, tablename2, columnname2, ondele
     """ Update the foreign keys between tables to match the given one, and
         return ``True`` if the given foreign key has been recreated.
     """
-    # Do not use 'information_schema' here, as those views are awfully slow!
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        fks = get_foreign_keys(cr, tablename1, columnname1, tablename2, columnname2, ondelete)
+        if fks:
+            return False
+        add_foreign_key(cr, tablename1, columnname1, tablename2, columnname2, ondelete)
+        return True
+
     deltype = _CONFDELTYPES.get(ondelete.upper(), 'a')
     cr.execute(SQL(
         """ SELECT con.conname, c2.relname, a2.attname, con.confdeltype as deltype
@@ -543,6 +724,10 @@ def fix_foreign_key(cr, tablename1, columnname1, tablename2, columnname2, ondele
 
 def index_exists(cr, indexname):
     """ Return whether the given index exists. """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cr.execute(SQL("SELECT 1 FROM sys.indexes WHERE name = %s", indexname))
+        return cr.rowcount
     cr.execute(SQL("SELECT 1 FROM pg_indexes WHERE indexname=%s"
                    " AND schemaname = current_schema", indexname))
     return cr.rowcount
@@ -554,6 +739,9 @@ def check_index_exist(cr, indexname):
 
 def index_definition(cr, indexname):
     """ Read the index definition from the database """
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        return (None, None)
     cr.execute(SQL("""
         SELECT idx.indexdef, d.description
         FROM pg_class c
@@ -576,19 +764,30 @@ def create_index(
     comment=None,
     unique=False
 ):
-    """ Create the given index unless it exists.
-
-    :param cr: The cursor
-    :param indexname: The name of the index
-    :param tablename: The name of the table
-    :param method: The type of the index (default: btree)
-    :param where: WHERE clause for the index (default: '')
-    :param comment: The comment to set on the index
-    :param unique: Whether the index is unique or not (default: False)
-    """
+    """ Create the given index unless it exists. """
     assert expressions, "Missing expressions"
     if index_exists(cr, indexname):
         return
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        where_clause = SQL()
+        if where:
+            translated_where = re.sub(r'\btrue\b', '1', where, flags=re.IGNORECASE)
+            translated_where = re.sub(r'\bfalse\b', '0', translated_where, flags=re.IGNORECASE)
+            where_clause = SQL(" WHERE %s", SQL(translated_where))
+
+        query = SQL(
+            "CREATE %sNONCLUSTERED INDEX %s ON %s (%s)%s",
+            SQL("UNIQUE ") if unique else SQL(),
+            SQL.identifier(indexname),
+            SQL.identifier(tablename),
+            SQL(", ").join(SQL(expression) for expression in expressions),
+            where_clause,
+        )
+        cr.execute(query, log_exceptions=False)
+        _schema.debug("Table %r: created index %r (MSSQL)", tablename, indexname)
+        return
+
     definition = SQL(
         "USING %s (%s)%s",
         SQL(method),
@@ -629,16 +828,47 @@ def create_unique_index(cr, indexname, tablename, expressions):
 
 def drop_index(cr, indexname, tablename):
     """ Drop the given index if it exists. """
-    cr.execute(SQL("DROP INDEX IF EXISTS %s", SQL.identifier(indexname)))
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cr.execute(SQL("DROP INDEX IF EXISTS %s ON %s", SQL.identifier(indexname), SQL.identifier(tablename)))
+    else:
+        cr.execute(SQL("DROP INDEX IF EXISTS %s", SQL.identifier(indexname)))
     _schema.debug("Table %r: dropped index %r", tablename, indexname)
 
 
 def drop_view_if_exists(cr, viewname):
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cr.execute(SQL("IF OBJECT_ID(%s, 'V') IS NOT NULL DROP VIEW %s", f"dbo.{viewname}", SQL.identifier(viewname)))
+        return
     kind = table_kind(cr, viewname)
     if kind == TableKind.View:
         cr.execute(SQL("DROP VIEW %s CASCADE", SQL.identifier(viewname)))
     elif kind == TableKind.Materialized:
         cr.execute(SQL("DROP MATERIALIZED VIEW %s CASCADE", SQL.identifier(viewname)))
+
+
+def create_sequence_mssql(cr, seq_name: str, start: int = 1, increment: int = 1) -> None:
+    """ Creates a native SQL Server SEQUENCE object if not exists. """
+    cr.execute(SQL("""
+        IF NOT EXISTS (SELECT 1 FROM sys.sequences WHERE name = %s AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE SEQUENCE %s AS INT START WITH %s INCREMENT BY %s;
+        END
+    """, seq_name, SQL.identifier(seq_name), start, increment))
+    _schema.debug("Sequence %r: ensured (MSSQL)", seq_name)
+
+
+def set_sequence_value_mssql(cr, seq_name: str, val: int) -> None:
+    """ Restarts a SQL Server SEQUENCE at a specified value. """
+    cr.execute(SQL("ALTER SEQUENCE %s RESTART WITH %s", SQL.identifier(seq_name), val))
+    _schema.debug("Sequence %r: restarted with %d (MSSQL)", seq_name, val)
+
+
+def disable_lock_escalation_mssql(cr, tablename: str) -> None:
+    """ Disables lock escalation on high-volume transactional tables in MSSQL. """
+    cr.execute(SQL("ALTER TABLE %s SET (LOCK_ESCALATION = DISABLE)", SQL.identifier(tablename)))
+    _schema.debug("Table %r: lock escalation disabled (MSSQL)", tablename)
 
 
 def escape_psql(to_escape):
@@ -692,6 +922,23 @@ def increment_fields_skiplock(records, *fields):
 
     cr = records.env.cr
     tablename = records._table
+    backend = getattr(cr, '_backend_name', 'postgresql')
+    if backend == 'mssql':
+        cr.execute(SQL(
+            """
+            UPDATE %s WITH (UPDLOCK, ROWLOCK, READPAST)
+               SET %s
+             WHERE id IN %s
+            """,
+            SQL.identifier(tablename),
+            SQL(', ').join(
+                SQL("%s = COALESCE(%s, 0) + 1", SQL.identifier(field), SQL.identifier(field))
+                for field in fields
+            ),
+            tuple(records.ids),
+        ))
+        return bool(cr.rowcount)
+
     cr.execute(SQL(
         """
         UPDATE %s

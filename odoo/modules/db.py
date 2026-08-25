@@ -2,6 +2,7 @@
 """ Initialize the database for module management and Odoo installation. """
 from __future__ import annotations
 
+import json
 import logging
 import typing
 from enum import IntEnum
@@ -26,6 +27,209 @@ def is_initialized(cr: Cursor) -> bool:
     return odoo.tools.sql.table_exists(cr, 'ir_module_module')
 
 
+def _initialize_mssql(cr: BaseCursor) -> None:
+    """ Executes base table and sequence creation for Microsoft SQL Server. """
+    for seq_name in [
+        'ir_actions_id_seq', 'res_users_id_seq', 'res_groups_id_seq',
+        'ir_module_category_id_seq', 'ir_module_module_id_seq',
+        'ir_module_module_dependency_id_seq', 'ir_model_data_id_seq',
+        'res_currency_id_seq', 'res_company_id_seq', 'res_partner_id_seq',
+    ]:
+        odoo.tools.sql.create_sequence_mssql(cr, seq_name)
+
+    cr.execute("""
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'ir_actions' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE ir_actions (
+                id INT NOT NULL DEFAULT (NEXT VALUE FOR ir_actions_id_seq),
+                CONSTRAINT ir_actions_pk PRIMARY KEY CLUSTERED (id)
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'ir_act_window' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE ir_act_window (
+                id INT NOT NULL,
+                CONSTRAINT ir_act_window_pk PRIMARY KEY CLUSTERED (id),
+                CONSTRAINT ir_act_window_fk_ir_actions FOREIGN KEY (id) REFERENCES ir_actions(id) ON DELETE CASCADE
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'ir_act_report_xml' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE ir_act_report_xml (
+                id INT NOT NULL,
+                CONSTRAINT ir_act_report_xml_pk PRIMARY KEY CLUSTERED (id),
+                CONSTRAINT ir_act_report_xml_fk_ir_actions FOREIGN KEY (id) REFERENCES ir_actions(id) ON DELETE CASCADE
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'ir_act_url' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE ir_act_url (
+                id INT NOT NULL,
+                CONSTRAINT ir_act_url_pk PRIMARY KEY CLUSTERED (id),
+                CONSTRAINT ir_act_url_fk_ir_actions FOREIGN KEY (id) REFERENCES ir_actions(id) ON DELETE CASCADE
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'ir_act_server' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE ir_act_server (
+                id INT NOT NULL,
+                CONSTRAINT ir_act_server_pk PRIMARY KEY CLUSTERED (id),
+                CONSTRAINT ir_act_server_fk_ir_actions FOREIGN KEY (id) REFERENCES ir_actions(id) ON DELETE CASCADE
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'ir_act_client' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE ir_act_client (
+                id INT NOT NULL,
+                CONSTRAINT ir_act_client_pk PRIMARY KEY CLUSTERED (id),
+                CONSTRAINT ir_act_client_fk_ir_actions FOREIGN KEY (id) REFERENCES ir_actions(id) ON DELETE CASCADE
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'res_users' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE res_users (
+                id INT NOT NULL DEFAULT (NEXT VALUE FOR res_users_id_seq),
+                company_id INT,
+                partner_id INT,
+                active BIT DEFAULT 1,
+                create_date DATETIME2(6),
+                login NVARCHAR(64) NOT NULL UNIQUE,
+                password NVARCHAR(MAX) DEFAULT NULL,
+                CONSTRAINT res_users_pk PRIMARY KEY CLUSTERED (id)
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'res_groups' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE res_groups (
+                id INT NOT NULL DEFAULT (NEXT VALUE FOR res_groups_id_seq),
+                name NVARCHAR(MAX) NOT NULL,
+                CONSTRAINT res_groups_pk PRIMARY KEY CLUSTERED (id)
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'ir_module_category' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE ir_module_category (
+                id INT NOT NULL DEFAULT (NEXT VALUE FOR ir_module_category_id_seq),
+                create_uid INT,
+                create_date DATETIME2(6),
+                write_date DATETIME2(6),
+                write_uid INT,
+                parent_id INT,
+                name NVARCHAR(MAX) NOT NULL,
+                CONSTRAINT ir_module_category_pk PRIMARY KEY CLUSTERED (id),
+                CONSTRAINT ir_module_category_parent_fk FOREIGN KEY (parent_id) REFERENCES ir_module_category(id) ON DELETE NO ACTION
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'ir_module_module' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE ir_module_module (
+                id INT NOT NULL DEFAULT (NEXT VALUE FOR ir_module_module_id_seq),
+                create_uid INT,
+                create_date DATETIME2(6),
+                write_date DATETIME2(6),
+                write_uid INT,
+                website NVARCHAR(MAX),
+                summary NVARCHAR(MAX),
+                name NVARCHAR(256) NOT NULL,
+                author NVARCHAR(MAX),
+                icon NVARCHAR(MAX),
+                state NVARCHAR(16),
+                latest_version NVARCHAR(MAX),
+                shortdesc NVARCHAR(MAX),
+                category_id INT,
+                description NVARCHAR(MAX),
+                application BIT DEFAULT 0,
+                demo BIT DEFAULT 0,
+                web BIT DEFAULT 0,
+                license NVARCHAR(32),
+                sequence INT DEFAULT 100,
+                auto_install BIT DEFAULT 0,
+                to_buy BIT DEFAULT 0,
+                CONSTRAINT ir_module_module_pk PRIMARY KEY CLUSTERED (id),
+                CONSTRAINT ir_module_module_category_fk FOREIGN KEY (category_id) REFERENCES ir_module_category(id) ON DELETE SET NULL
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'ir_module_module_dependency' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE ir_module_module_dependency (
+                id INT NOT NULL DEFAULT (NEXT VALUE FOR ir_module_module_dependency_id_seq),
+                name NVARCHAR(MAX),
+                module_id INT,
+                auto_install_required BIT DEFAULT 1,
+                CONSTRAINT ir_module_module_dependency_pk PRIMARY KEY CLUSTERED (id),
+                CONSTRAINT ir_module_module_dep_mod_fk FOREIGN KEY (module_id) REFERENCES ir_module_module(id) ON DELETE CASCADE
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'ir_model_data' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE ir_model_data (
+                id INT NOT NULL DEFAULT (NEXT VALUE FOR ir_model_data_id_seq),
+                create_uid INT,
+                create_date DATETIME2(6) DEFAULT (SYSUTCDATETIME()),
+                write_date DATETIME2(6) DEFAULT (SYSUTCDATETIME()),
+                write_uid INT,
+                res_id INT,
+                noupdate BIT DEFAULT 0,
+                name NVARCHAR(256) NOT NULL,
+                module NVARCHAR(256) NOT NULL,
+                model NVARCHAR(256) NOT NULL,
+                CONSTRAINT ir_model_data_pk PRIMARY KEY CLUSTERED (id)
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'res_currency' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE res_currency (
+                id INT NOT NULL DEFAULT (NEXT VALUE FOR res_currency_id_seq),
+                name NVARCHAR(256) NOT NULL,
+                symbol NVARCHAR(256) NOT NULL,
+                CONSTRAINT res_currency_pk PRIMARY KEY CLUSTERED (id)
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'res_company' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE res_company (
+                id INT NOT NULL DEFAULT (NEXT VALUE FOR res_company_id_seq),
+                name NVARCHAR(256) NOT NULL,
+                partner_id INT,
+                currency_id INT,
+                sequence INT,
+                create_date DATETIME2(6),
+                CONSTRAINT res_company_pk PRIMARY KEY CLUSTERED (id)
+            );
+        END;
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'res_partner' AND schema_id = SCHEMA_ID('dbo'))
+        BEGIN
+            CREATE TABLE res_partner (
+                id INT NOT NULL DEFAULT (NEXT VALUE FOR res_partner_id_seq),
+                company_id INT,
+                create_date DATETIME2(6),
+                name NVARCHAR(MAX),
+                CONSTRAINT res_partner_pk PRIMARY KEY CLUSTERED (id)
+            );
+        END;
+    """)
+
+    cr.execute("INSERT INTO res_currency (id, name, symbol) VALUES (1, 'USD', '$')")
+    cr.execute("INSERT INTO ir_model_data (name, module, model, noupdate, res_id) VALUES ('USD', 'base', 'res.currency', 1, 1)")
+    odoo.tools.sql.set_sequence_value_mssql(cr, 'res_currency_id_seq', 2)
+
+    cr.execute("INSERT INTO res_company (id, name, partner_id, currency_id, create_date) VALUES (1, 'My Company', 1, 1, SYSUTCDATETIME())")
+    cr.execute("INSERT INTO ir_model_data (name, module, model, noupdate, res_id) VALUES ('main_company', 'base', 'res.company', 1, 1)")
+    odoo.tools.sql.set_sequence_value_mssql(cr, 'res_company_id_seq', 2)
+
+    cr.execute("INSERT INTO res_partner (id, name, company_id, create_date) VALUES (1, 'My Company', 1, SYSUTCDATETIME())")
+    cr.execute("INSERT INTO ir_model_data (name, module, model, noupdate, res_id) VALUES ('main_partner', 'base', 'res.partner', 1, 1)")
+    odoo.tools.sql.set_sequence_value_mssql(cr, 'res_partner_id_seq', 2)
+
+    cr.execute("INSERT INTO res_users (id, login, password, active, partner_id, company_id, create_date) VALUES (1, '__system__', NULL, 0, 1, 1, SYSUTCDATETIME())")
+    cr.execute("INSERT INTO ir_model_data (name, module, model, noupdate, res_id) VALUES ('user_root', 'base', 'res.users', 1, 1)")
+    odoo.tools.sql.set_sequence_value_mssql(cr, 'res_users_id_seq', 2)
+
+    cr.execute("INSERT INTO res_groups (id, name) VALUES (1, '{\"en_US\": \"Employee\"}')")
+    cr.execute("INSERT INTO ir_model_data (name, module, model, noupdate, res_id) VALUES ('group_user', 'base', 'res.groups', 1, 1)")
+    odoo.tools.sql.set_sequence_value_mssql(cr, 'res_groups_id_seq', 2)
+
+
 def initialize(cr: Cursor) -> None:
     """ Initialize a database with for the ORM.
 
@@ -34,15 +238,19 @@ def initialize(cr: Cursor) -> None:
     and ir_model_data entries.
 
     """
-    try:
-        f = odoo.tools.misc.file_path('base/data/base_data.sql')
-    except FileNotFoundError:
-        m = "File not found: 'base.sql' (provided by module 'base')."
-        _logger.critical(m)
-        raise OSError(m)
+    backend = getattr(cr, '_backend_name', 'postgresql') or odoo.tools.config.get('db_backend', 'postgresql')
+    if backend == 'mssql':
+        _initialize_mssql(cr)
+    else:
+        try:
+            f = odoo.tools.misc.file_path('base/data/base_data.sql')
+        except FileNotFoundError:
+            m = "File not found: 'base.sql' (provided by module 'base')."
+            _logger.critical(m)
+            raise OSError(m)
 
-    with odoo.tools.misc.file_open(f) as base_sql_file:
-        cr.execute(base_sql_file.read())  # pylint: disable=sql-injection
+        with odoo.tools.misc.file_open(f) as base_sql_file:
+            cr.execute(base_sql_file.read())  # pylint: disable=sql-injection
 
     for info in odoo.modules.Manifest.all_addon_manifests():
         module_name = info.name
@@ -54,18 +262,33 @@ def initialize(cr: Cursor) -> None:
         else:
             state = 'uninstallable'
 
-        cr.execute('INSERT INTO ir_module_module \
-                (author, website, name, shortdesc, description, \
-                    category_id, auto_install, state, web, license, application, icon, sequence, summary) \
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id', (
-            info['author'],
-            info['website'], module_name, Json({'en_US': info['name']}),
-            Json({'en_US': info['description']}), category_id,
-            info['auto_install'] is not False, state,
-            info['web'],
-            info['license'],
-            info['application'], info['icon'],
-            info['sequence'], Json({'en_US': info['summary']})))
+        if backend == 'mssql':
+            cr.execute('INSERT INTO ir_module_module \
+                    (author, website, name, shortdesc, description, \
+                        category_id, auto_install, state, web, license, application, icon, sequence, summary) \
+                    OUTPUT inserted.id \
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)', (
+                info['author'],
+                info['website'], module_name, json.dumps({'en_US': info['name']}),
+                json.dumps({'en_US': info['description']}), category_id,
+                1 if info['auto_install'] is not False else 0, state,
+                info['web'],
+                info['license'],
+                info['application'], info['icon'],
+                info['sequence'], json.dumps({'en_US': info['summary']})))
+        else:
+            cr.execute('INSERT INTO ir_module_module \
+                    (author, website, name, shortdesc, description, \
+                        category_id, auto_install, state, web, license, application, icon, sequence, summary) \
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id', (
+                info['author'],
+                info['website'], module_name, Json({'en_US': info['name']}),
+                Json({'en_US': info['description']}), category_id,
+                info['auto_install'] is not False, state,
+                info['web'],
+                info['license'],
+                info['application'], info['icon'],
+                info['sequence'], Json({'en_US': info['summary']})))
         row = cr.fetchone()
         assert row is not None  # for typing
         module_id = row[0]
@@ -173,6 +396,8 @@ def has_unaccent(cr: BaseCursor) -> FunctionStatus:
 
     :rtype: FunctionStatus
     """
+    if getattr(cr, '_backend_name', 'postgresql') == 'mssql' or odoo.tools.config.get('db_backend') == 'mssql':
+        return FunctionStatus.INDEXABLE
     cr.execute("""
         SELECT p.provolatile
         FROM pg_proc p
@@ -196,5 +421,7 @@ def has_trigram(cr: BaseCursor) -> bool:
     pg_trgm module but any similar function will be picked by Odoo.
 
     """
+    if getattr(cr, '_backend_name', 'postgresql') == 'mssql' or odoo.tools.config.get('db_backend') == 'mssql':
+        return False
     cr.execute("SELECT proname FROM pg_proc WHERE proname='word_similarity'")
     return len(cr.fetchall()) > 0
