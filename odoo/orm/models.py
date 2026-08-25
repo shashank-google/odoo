@@ -52,7 +52,7 @@ from odoo.tools import (
     DEFAULT_SERVER_DATE_FORMAT, DEFAULT_SERVER_DATETIME_FORMAT, format_list,
     frozendict, get_lang, OrderedSet,
     ormcache, partition, Query, split_every, unique,
-    SQL, sql, groupby,
+    SQL, sql, groupby, config,
 )
 from odoo.tools.constants import PREFETCH_MAX
 from odoo.tools.lru import LRU
@@ -3308,7 +3308,9 @@ class BaseModel(metaclass=MetaModel):
         else:
             info['field_display'] = f"'{format_list(self.env, columns)}'"
 
-        if isinstance(exc, psycopg2.errors.NotNullViolation):
+        from odoo.sql_db import NotNullViolation, ForeignKeyViolation, UniqueViolation
+
+        if isinstance(exc, (psycopg2.errors.NotNullViolation, NotNullViolation)):
             return self.env._(
                 "Missing required value for the field %(field_display)s.\n"
                 "Model: %(model_display)s\n"
@@ -3317,7 +3319,7 @@ class BaseModel(metaclass=MetaModel):
                 **info,
             )
 
-        if isinstance(exc, psycopg2.errors.ForeignKeyViolation):
+        if isinstance(exc, (psycopg2.errors.ForeignKeyViolation, ForeignKeyViolation)):
             if len(columns) != 1:
                 info['field_display'] = info['constraint_name']
             return self.env._(
@@ -3328,7 +3330,7 @@ class BaseModel(metaclass=MetaModel):
                 **info,
             )
 
-        if isinstance(exc, psycopg2.errors.UniqueViolation) and columns:
+        if isinstance(exc, (psycopg2.errors.UniqueViolation, UniqueViolation)) and columns:
             column_names = [self._fields[f].string if f in self._fields else f for f in columns]
             info['field_display'] = f"'{', '.join(columns)}' ({format_list(self.env, column_names)})"
             info['detail'] = diag.message_detail  # contains conflicting key and value
@@ -4884,12 +4886,21 @@ class BaseModel(metaclass=MetaModel):
                 for row in rows:
                     row.append(SQL_DEFAULT)
 
-            cr.execute(SQL(
-                'INSERT INTO %s (%s) VALUES %s RETURNING "id"',
-                SQL.identifier(self._table),
-                SQL(', ').join(map(SQL.identifier, columns)),
-                SQL(', ').join(tuple(row) for row in rows),
-            ))
+            backend = config.get('db_backend', 'postgresql')
+            if backend == 'mssql':
+                cr.execute(SQL(
+                    'INSERT INTO %s (%s) OUTPUT inserted."id" VALUES %s',
+                    SQL.identifier(self._table),
+                    SQL(', ').join(map(SQL.identifier, columns)),
+                    SQL(', ').join(tuple(row) for row in rows),
+                ))
+            else:
+                cr.execute(SQL(
+                    'INSERT INTO %s (%s) VALUES %s RETURNING "id"',
+                    SQL.identifier(self._table),
+                    SQL(', ').join(map(SQL.identifier, columns)),
+                    SQL(', ').join(tuple(row) for row in rows),
+                ))
             ids.extend(id_ for id_, in cr.fetchall())
 
         # put the new records in cache, and update inverse fields, for many2one
@@ -4963,19 +4974,36 @@ class BaseModel(metaclass=MetaModel):
         if not self._parent_store:
             return
 
-        updated = self.env.execute_query(SQL(
-            """ UPDATE %(table)s node
-                SET parent_path=concat((
-                        SELECT parent.parent_path
-                        FROM %(table)s parent
-                        WHERE parent.id=node.%(parent)s
-                    ), node.id, '/')
-                WHERE node.id IN %(ids)s
-                RETURNING node.id, node.parent_path """,
-            table=SQL.identifier(self._table),
-            parent=SQL.identifier(self._parent_name),
-            ids=tuple(self.ids),
-        ))
+        backend = config.get('db_backend', 'postgresql')
+        if backend == 'mssql':
+            updated = self.env.execute_query(SQL(
+                """ UPDATE node
+                    SET parent_path=concat((
+                            SELECT parent.parent_path
+                            FROM %(table)s parent
+                            WHERE parent.id=node.%(parent)s
+                        ), node.id, '/')
+                    OUTPUT inserted.id, inserted.parent_path
+                    FROM %(table)s node
+                    WHERE node.id IN %(ids)s """,
+                table=SQL.identifier(self._table),
+                parent=SQL.identifier(self._parent_name),
+                ids=tuple(self.ids),
+            ))
+        else:
+            updated = self.env.execute_query(SQL(
+                """ UPDATE %(table)s node
+                    SET parent_path=concat((
+                            SELECT parent.parent_path
+                            FROM %(table)s parent
+                            WHERE parent.id=node.%(parent)s
+                        ), node.id, '/')
+                    WHERE node.id IN %(ids)s
+                    RETURNING node.id, node.parent_path """,
+                table=SQL.identifier(self._table),
+                parent=SQL.identifier(self._parent_name),
+                ids=tuple(self.ids),
+            ))
 
         # update the cache of updated nodes, and determine what to recompute
         field = self._fields['parent_path']
@@ -5019,6 +5047,7 @@ class BaseModel(metaclass=MetaModel):
 
     def _parent_store_update(self) -> None:
         """ Update the parent_path field of ``self``. """
+        backend = config.get('db_backend', 'postgresql')
         for parent, records in self.grouped(self._parent_name).items():
             # determine new prefix of parent_path of records
             prefix = parent.parent_path or ""
@@ -5030,19 +5059,35 @@ class BaseModel(metaclass=MetaModel):
                     raise UserError(_("Recursion Detected."))
 
             # update parent_path of all records and their descendants
-            updated = dict(self.env.execute_query(SQL(
-                """ UPDATE %(table)s child
-                    SET parent_path = concat(%(prefix)s, substr(child.parent_path,
-                            length(node.parent_path) - length(node.id || '/') + 1))
-                    FROM %(table)s node
-                    WHERE node.id IN %(ids)s
-                    AND child.parent_path LIKE concat(node.parent_path, %(wildcard)s)
-                    RETURNING child.id, child.parent_path """,
-                table=SQL.identifier(self._table),
-                prefix=prefix,
-                ids=tuple(records.ids),
-                wildcard='%',
-            )))
+            if backend == 'mssql':
+                query_sql = SQL(
+                    """ UPDATE child
+                        SET parent_path = concat(%(prefix)s, substring(child.parent_path,
+                                len(node.parent_path) - len(cast(node.id as varchar) + '/') + 1, 8000))
+                        OUTPUT inserted.id, inserted.parent_path
+                        FROM %(table)s child, %(table)s node
+                        WHERE node.id IN %(ids)s
+                        AND child.parent_path LIKE concat(node.parent_path, %(wildcard)s) """,
+                    table=SQL.identifier(self._table),
+                    prefix=prefix,
+                    ids=tuple(records.ids),
+                    wildcard='%',
+                )
+            else:
+                query_sql = SQL(
+                    """ UPDATE %(table)s child
+                        SET parent_path = concat(%(prefix)s, substr(child.parent_path,
+                                length(node.parent_path) - length(node.id || '/') + 1))
+                        FROM %(table)s node
+                        WHERE node.id IN %(ids)s
+                        AND child.parent_path LIKE concat(node.parent_path, %(wildcard)s)
+                        RETURNING child.id, child.parent_path """,
+                    table=SQL.identifier(self._table),
+                    prefix=prefix,
+                    ids=tuple(records.ids),
+                    wildcard='%',
+                )
+            updated = dict(self.env.execute_query(query_sql))
 
             # update the cache of updated nodes, and determine what to recompute
             field = self._fields['parent_path']
@@ -5578,13 +5623,16 @@ class BaseModel(metaclass=MetaModel):
             return
         query = Query(self.env, self._table, self._table_sql)
         query.add_where(SQL("%s IN %s", SQL.identifier(self._table, 'id'), tuple(ids)))
-        # Use SKIP LOCKED instead of NOWAIT because the later aborts the
-        # transaction and we do not want to use SAVEPOINTS.
-        if allow_referencing:
-            lock_sql = SQL("FOR NO KEY UPDATE SKIP LOCKED")
+        backend = config.get('db_backend', 'postgresql')
+        if backend == 'mssql':
+            query.lock_mode = 'NO KEY UPDATE SKIP LOCKED' if allow_referencing else 'UPDATE SKIP LOCKED'
+            rows = self.env.execute_query(query.select())
         else:
-            lock_sql = SQL("FOR UPDATE SKIP LOCKED")
-        rows = self.env.execute_query(SQL("%s %s", query.select(), lock_sql))
+            if allow_referencing:
+                lock_sql = SQL("FOR NO KEY UPDATE SKIP LOCKED")
+            else:
+                lock_sql = SQL("FOR UPDATE SKIP LOCKED")
+            rows = self.env.execute_query(SQL("%s %s", query.select(), lock_sql))
         if len(rows) != len(ids):
             raise LockError(self.env._("Cannot grab a lock on records"))
 
@@ -5612,11 +5660,16 @@ class BaseModel(metaclass=MetaModel):
             query.add_where(SQL("%s IN %s", SQL.identifier(self._table, 'id'), tuple(ids)))
         if not ids:
             return self
-        if allow_referencing:
-            lock_sql = SQL("FOR NO KEY UPDATE SKIP LOCKED")
+        backend = config.get('db_backend', 'postgresql')
+        if backend == 'mssql':
+            query.lock_mode = 'NO KEY UPDATE SKIP LOCKED' if allow_referencing else 'UPDATE SKIP LOCKED'
+            sql = query.select()
         else:
-            lock_sql = SQL("FOR UPDATE SKIP LOCKED")
-        sql = SQL("%s %s", query.select(), lock_sql)
+            if allow_referencing:
+                lock_sql = SQL("FOR NO KEY UPDATE SKIP LOCKED")
+            else:
+                lock_sql = SQL("FOR UPDATE SKIP LOCKED")
+            sql = SQL("%s %s", query.select(), lock_sql)
         real_ids = (id_ for [id_] in self.env.execute_query(sql))
         valid_ids = {*real_ids, *new_ids}
         return self.browse(i for i in self._ids if i in valid_ids)
